@@ -21,6 +21,7 @@ pub struct Demo {
     no_sensor: bool,
     settings: Settings,
     history: VecDeque<(f64, Vec<f64>)>,
+    trend: VecDeque<PinBucket>,
     imu: VecDeque<(f64, f64, f64, f64)>,
     imu_last: f64,
     fast_until: f64,
@@ -76,6 +77,7 @@ impl Demo {
             no_sensor,
             settings: Settings::default(),
             history: VecDeque::new(),
+            trend: VecDeque::new(),
             imu: VecDeque::new(),
             imu_last: t - 60.0,
             fast_until: 0.0,
@@ -90,7 +92,12 @@ impl Demo {
         d.settings.oc_power_enabled = true;
         d.settings.oc_mem_enabled = true;
         let _ = d.oc_apply();
-        // five minutes of history, so the chart is not empty
+        // an hour of trend and five minutes of history, so the chart is not empty
+        for i in 0..PIN_TREND_SECONDS as usize {
+            let ts = t - PIN_TREND_SECONDS + i as f64;
+            let pins = d.pins(ts);
+            PinBucket::add(&mut d.trend, ts, &pins);
+        }
         for i in 0..600 {
             let ts = t - 300.0 + i as f64 * 0.5;
             let pins = d.pins(ts);
@@ -344,6 +351,7 @@ impl Demo {
         let t = now();
         let amps = self.pins(t);
         self.watts = amps.iter().sum::<f64>() * 12.0;
+        PinBucket::add(&mut self.trend, t, &amps);
         self.history.push_back((t, amps.clone()));
         while self.history.front().is_some_and(|h| t - h.0 > 300.0) {
             self.history.pop_front();
@@ -553,6 +561,7 @@ impl Backend for Demo {
             }
             Request::OverclockStatus => Response::OverclockStatus { status: self.oc_status() },
             Request::OverclockLive => Response::OverclockLive { live: self.oc_live() },
+            Request::PinTrend => Response::PinTrend { buckets: self.trend.iter().cloned().collect() },
         })
     }
 }

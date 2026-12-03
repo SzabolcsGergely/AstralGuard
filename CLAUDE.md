@@ -118,7 +118,8 @@ No resource compiler is needed on either toolchain: `build.rs` writes the `.res`
   nothing until Scan is pressed.
 - **Screenshots:** `astralguard ui --demo --phase 35 --screenshot out.png --tab live|overclock|imu|protection|settings|log
   [--theme <name>] [--size 800x820] [--scale 1.5] [--confirm pause|exit|reset|calibrate|warnings|scan|scan-result]
-  [--check-layout]` renders one frame and exits; `--check-layout` makes it exit 3 when the
+  [--history 1|5|15|30|60] [--check-layout]` renders one frame and exits (`--history` is the
+  Overview chart's period in minutes); `--check-layout` makes it exit 3 when the
   tab would scroll or its content is wider than the window. `docs/screenshots/` is made
   this way.
 - **Real card:** `astralguard probe` reads the chip and prints pins, volts and tilt. It is

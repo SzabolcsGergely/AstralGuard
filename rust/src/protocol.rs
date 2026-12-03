@@ -432,6 +432,9 @@ pub enum Request {
     /// What the card runs now, for the Overclock tab's tiles: NVML and the clock-domain
     /// measure only, no NVAPI (the V/F curve stays in `OverclockStatus`).
     OverclockLive,
+    /// The last hour of pin current in 5 s buckets, for the Overview chart's longer periods.
+    /// Asked for only while that chart shows more than `Live::history`'s five minutes.
+    PinTrend,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -451,7 +454,52 @@ pub enum Response {
     Overclock { report: OcReport },
     OverclockStatus { status: OcStatus },
     OverclockLive { live: OcLive },
+    PinTrend { buckets: Vec<PinBucket> },
     Error { message: String },
+}
+
+/// How long one `PinBucket` is, and how far back the trend goes.
+pub const PIN_TREND_BUCKET_SECONDS: f64 = 5.0;
+pub const PIN_TREND_SECONDS: f64 = 3600.0;
+
+/// The pin current over `PIN_TREND_BUCKET_SECONDS`: the busiest pin's highest sample (and
+/// which pin it was) and the quietest pin's lowest, so a peak survives the bucketing.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PinBucket {
+    /// Unix seconds at the bucket's start.
+    pub ts: f64,
+    pub max_amps: f64,
+    /// 1-based, as in "Pin3".
+    pub max_pin: u8,
+    pub min_amps: f64,
+}
+
+impl PinBucket {
+    /// Add one sample (amps per pin, in pin order) to the trend, dropping what is older than
+    /// `PIN_TREND_SECONDS`.
+    pub fn add(trend: &mut std::collections::VecDeque<PinBucket>, now: f64, amps: &[f64]) {
+        let Some((i, &hi)) = amps.iter().enumerate().reduce(|a, b| if b.1 > a.1 { b } else { a }) else { return };
+        let lo = amps.iter().cloned().fold(f64::MAX, f64::min);
+        let start = (now / PIN_TREND_BUCKET_SECONDS).floor() * PIN_TREND_BUCKET_SECONDS;
+        match trend.back_mut() {
+            Some(b) if b.ts == start => {
+                if hi > b.max_amps {
+                    b.max_amps = hi;
+                    b.max_pin = i as u8 + 1;
+                }
+                b.min_amps = b.min_amps.min(lo);
+            }
+            // A clock that went back (a test, a changed system time) starts over.
+            Some(b) if b.ts > start => {
+                trend.clear();
+                trend.push_back(PinBucket { ts: start, max_amps: hi, max_pin: i as u8 + 1, min_amps: lo });
+            }
+            _ => trend.push_back(PinBucket { ts: start, max_amps: hi, max_pin: i as u8 + 1, min_amps: lo }),
+        }
+        while trend.front().is_some_and(|b| now - b.ts > PIN_TREND_SECONDS) {
+            trend.pop_front();
+        }
+    }
 }
 
 /// The outcome of one overclock setting in an apply, a restore or a re-apply after release.
@@ -607,5 +655,36 @@ mod tests {
         assert!(sag_mm(0.0, 357.6).abs() < 1e-9);
         assert!((sag_mm(1.0, 357.6) - 6.24).abs() < 0.01, "{}", sag_mm(1.0, 357.6));
         assert!(sag_mm(-1.0, 357.6) < 0.0, "the sign says which way");
+    }
+
+    #[test]
+    fn a_trend_bucket_keeps_the_peak_and_its_pin_and_the_lowest_pin() {
+        let mut trend = std::collections::VecDeque::new();
+        PinBucket::add(&mut trend, 100.0, &[8.0, 9.0, 7.0]);
+        PinBucket::add(&mut trend, 101.0, &[8.0, 8.5, 11.5]); // the same 5 s: Pin3 peaks
+        PinBucket::add(&mut trend, 104.5, &[6.0, 9.0, 9.0]); // lower, and Pin1 dips
+        assert_eq!(trend.len(), 1);
+        assert_eq!(trend[0], PinBucket { ts: 100.0, max_amps: 11.5, max_pin: 3, min_amps: 6.0 });
+        PinBucket::add(&mut trend, 105.0, &[1.0, 1.0]);
+        assert_eq!(trend.len(), 2, "a new bucket every 5 s");
+        assert_eq!((trend[1].ts, trend[1].max_pin), (105.0, 1), "the first pin on a tie");
+        PinBucket::add(&mut trend, 106.0, &[]);
+        assert_eq!(trend.len(), 2, "a sample without pins changes nothing");
+    }
+
+    #[test]
+    fn the_trend_keeps_an_hour_and_starts_over_when_the_clock_goes_back() {
+        let mut trend = std::collections::VecDeque::new();
+        let t0 = 1_000_000.0;
+        let mut t = t0;
+        while t <= t0 + 2.0 * PIN_TREND_SECONDS {
+            PinBucket::add(&mut trend, t, &[5.0; 6]);
+            t += 0.5;
+        }
+        assert_eq!(trend.len(), (PIN_TREND_SECONDS / PIN_TREND_BUCKET_SECONDS) as usize + 1);
+        assert!(trend.iter().all(|b| t - b.ts <= PIN_TREND_SECONDS + PIN_TREND_BUCKET_SECONDS));
+        PinBucket::add(&mut trend, t0, &[2.0; 6]);
+        assert_eq!(trend.len(), 1, "an hour back in time: nothing older can be trusted");
+        assert_eq!(trend[0].max_amps, 2.0);
     }
 }

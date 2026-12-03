@@ -283,6 +283,14 @@ jobs:
               fi
             done
           done
+          # The Overview's long chart periods (5 s buckets from the trend request) at both widths.
+          for size in 800x820 660x820; do
+            out="../screenshots/live-1h-${size}.png"
+            if ! xvfb-run -a -s "-screen 0 1920x1080x24"                 ./target/release/astralguard ui --demo --phase 67 --tab live --history 60 --size "$size"                 --screenshot "$out" --check-layout; then
+              echo "::error::the Overview with an hour of history does not fit at $size"
+              status=1
+            fi
+          done
           ls -l ../screenshots
           exit $status
       - uses: actions/upload-artifact@v7

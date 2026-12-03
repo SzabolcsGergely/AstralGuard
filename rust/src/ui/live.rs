@@ -1,13 +1,84 @@
-//! Overview tab: the connector, the numbers that matter, five minutes of history.
+//! Overview tab: the connector, the numbers that matter, the pin history (1 minute to an hour).
 
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::theme::{self, Theme};
 use super::thermal::{self, Thermal};
 use super::widgets::{self as w, Tile};
-use crate::protocol::{Live, ResponseMode, SagStatus, Settings, Status};
+use crate::protocol::{Live, PinBucket, ResponseMode, SagStatus, Settings, Status, PIN_TREND_BUCKET_SECONDS};
 
-const HISTORY_SECONDS: f64 = 300.0;
+/// The chart's periods in minutes. Up to 5 the chart draws every sample (`Live::history`);
+/// beyond, the service's 5 s buckets (`Request::PinTrend`).
+pub const PERIODS: [u32; 5] = [1, 5, 15, 30, 60];
+/// The longest period drawn from every sample.
+pub const FINE_MINUTES: u32 = 5;
+
+/// A period from ui.json, or the default when it is not one of PERIODS.
+pub fn period(minutes: u32) -> u32 {
+    if PERIODS.contains(&minutes) {
+        minutes
+    } else {
+        FINE_MINUTES
+    }
+}
+
+fn period_label(minutes: u32) -> String {
+    if minutes == 60 {
+        "1 h".into()
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+/// Time-axis ticks for a period: the step between them, in seconds.
+fn tick_step(seconds: f64) -> f64 {
+    match seconds as u32 {
+        0..=60 => 15.0,
+        61..=300 => 60.0,
+        301..=1800 => 300.0,
+        _ => 600.0,
+    }
+}
+
+fn tick_label(ago: f64) -> String {
+    let ago = ago.round() as u32;
+    match ago {
+        0 => "now".into(),
+        1..=59 => format!("-{ago}s"),
+        3600 => "-1h".into(),
+        _ => format!("-{}m", ago / 60),
+    }
+}
+
+/// One point of the chart: (unix seconds, busiest pin's amps, its 1-based number, quietest pin's amps).
+pub type Point = (f64, f64, u8, f64);
+
+/// What the chart draws for `seconds` back from `now`: every sample for the short periods, the
+/// trend's buckets (at their middle, never past now) for the long ones, and every sample while the
+/// trend has not arrived.
+pub fn series(l: &Live, trend: &[PinBucket], seconds: f64, now: f64) -> Vec<Point> {
+    if seconds <= f64::from(FINE_MINUTES * 60) || trend.is_empty() {
+        return l
+            .history
+            .iter()
+            .filter(|(ts, a)| now - ts <= seconds && !a.is_empty())
+            .map(|(ts, a)| {
+                let (i, hi) = a.iter().enumerate().fold((0, f64::MIN), |m, (i, &v)| if v > m.1 { (i, v) } else { m });
+                (*ts, hi, i as u8 + 1, a.iter().cloned().fold(f64::MAX, f64::min))
+            })
+            .collect();
+    }
+    trend
+        .iter()
+        .map(|b| ((b.ts + PIN_TREND_BUCKET_SECONDS / 2.0).min(now), b.max_amps, b.max_pin, b.min_amps))
+        .filter(|(ts, ..)| now - ts <= seconds)
+        .collect()
+}
+
+/// The highest current in the series, and where: the first one on a tie.
+pub fn peak(points: &[Point]) -> Option<Point> {
+    points.iter().cloned().reduce(|a, b| if b.1 > a.1 { b } else { a })
+}
 
 /// Indexes of pins far below the busiest one, by the imbalance check's own rule. Tier
 /// colours alone would paint a burnt-open 0 A pin as cool and fine.
@@ -48,8 +119,21 @@ pub fn amps_color(t: &Theme, amps: f64, s: &Settings) -> Option<Color32> {
     }
 }
 
+/// The pin chart's state, kept by the app: the period (from ui.json) and the last trend.
+pub struct Chart<'a> {
+    pub minutes: &'a mut u32,
+    pub trend: &'a [PinBucket],
+}
+
 /// Returns true when the person asked to edit the protection settings.
-pub fn show(ui: &mut egui::Ui, t: &Theme, live: Option<&Live>, mirror: bool, thermal: &mut Thermal) -> bool {
+pub fn show(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    live: Option<&Live>,
+    mirror: bool,
+    thermal: &mut Thermal,
+    chart: Chart,
+) -> bool {
     let empty = Live::default();
     let l = live.unwrap_or(&empty);
     let s = &l.settings;
@@ -161,7 +245,7 @@ pub fn show(ui: &mut egui::Ui, t: &Theme, live: Option<&Live>, mirror: bool, the
     let edit = w::summary_line(ui, t, "Protection", &text);
     ui.add_space(w::GAP);
 
-    history_chart(ui, t, l);
+    history_chart(ui, t, l, chart);
     edit
 }
 
@@ -234,33 +318,69 @@ fn sag_tile(t: &Theme, l: &Live) -> Tile {
     }
 }
 
-fn history_chart(ui: &mut egui::Ui, t: &Theme, l: &Live) {
+fn history_chart(ui: &mut egui::Ui, t: &Theme, l: &Live, chart: Chart) {
     let width = ui.available_width();
     // what the window leaves, so the tab does not scroll at the default size
     let height = ui.available_height().clamp(80.0, 150.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let p = ui.painter_at(rect.expand(1.0));
     p.rect(rect, 8.0, t.surface, Stroke::new(1.0_f32, t.border), egui::StrokeKind::Inside);
-    w::paint_caption(&p, rect.min + Vec2::new(12.0, 10.0), Align2::LEFT_TOP, "Pin history · 5 min", t.muted());
+    let minutes = period(*chart.minutes);
+    let cap = w::paint_caption(&p, rect.min + Vec2::new(12.0, 10.0), Align2::LEFT_TOP, "Pin history", t.muted());
 
-    // legend, top right
-    let mut x = rect.max.x - 12.0;
-    for (label, c) in [("min", t.blue), ("max", t.red)] {
-        let r = p.text(Pos2::new(x, rect.min.y + 16.0), Align2::RIGHT_CENTER, label, theme::regular(11.5), t.muted());
-        x = r.min.x - 6.0;
-        p.line_segment([Pos2::new(x - 14.0, r.center().y), Pos2::new(x, r.center().y)], Stroke::new(2.0_f32, c));
-        x -= 26.0;
+    // the period, after the caption: one click each
+    let mut x = cap.max.x + 10.0;
+    for m in PERIODS {
+        let label = if m == 60 { "1h".to_string() } else { format!("{m}m") };
+        let on = m == minutes;
+        let color = if on { t.text } else { t.muted() };
+        let galley = p.layout_no_wrap(label, theme::regular(11.5), color);
+        let r = Rect::from_center_size(
+            Pos2::new(x + galley.size().x / 2.0 + 6.0, cap.center().y),
+            galley.size() + Vec2::new(12.0, 4.0),
+        );
+        let resp = ui.interact(r, ui.scope_id().with(("pin-period", m)), Sense::click());
+        if on || resp.hovered() {
+            let fill = if on { t.accent.gamma_multiply(0.25) } else { t.grid().gamma_multiply(0.5) };
+            p.rect_filled(r, 5.0, fill);
+        }
+        p.galley(r.center() - galley.size() / 2.0, galley, color);
+        if resp.on_hover_text(format!("Show the last {}", period_label(m))).clicked() {
+            *chart.minutes = m;
+        }
+        x = r.max.x + 2.0;
     }
 
     let s = &l.settings;
     let thr =
         if l.pins.is_empty() && l.history.is_empty() { Settings::default().threshold_amps } else { s.threshold_amps };
     let now = w::now();
-    let hist: Vec<&(f64, Vec<f64>)> =
-        l.history.iter().filter(|(ts, a)| now - ts <= HISTORY_SECONDS && !a.is_empty()).collect();
-    let top = hist.iter().map(|(_, a)| a.iter().cloned().fold(f64::MIN, f64::max) * 1.1).fold(thr * 1.2, f64::max);
+    let seconds = f64::from(minutes * 60);
+    let pts = series(l, chart.trend, seconds, now);
+    let top_pin = if pts.len() >= 2 { peak(&pts).filter(|pk| pk.1 > 0.0) } else { None };
+
+    // legend, top right; the period's peak first, as the dot it is on the max line
+    let mut x = rect.max.x - 12.0;
+    let y = rect.min.y + 16.0;
+    for (label, c) in [("min", t.blue), ("max", t.red)] {
+        let r = p.text(Pos2::new(x, y), Align2::RIGHT_CENTER, label, theme::regular(11.5), t.muted());
+        x = r.min.x - 6.0;
+        p.line_segment([Pos2::new(x - 14.0, r.center().y), Pos2::new(x, r.center().y)], Stroke::new(2.0_f32, c));
+        x -= 26.0;
+    }
+    if let Some((_, amps, pin, _)) = top_pin {
+        let r = p.text(
+            Pos2::new(x, y),
+            Align2::RIGHT_CENTER,
+            format!("peak {amps:.1} A · Pin{pin}"),
+            theme::semibold(11.5),
+            amps_color(t, amps, s).unwrap_or(t.text),
+        );
+        p.circle(Pos2::new(r.min.x - 9.0, r.center().y), 3.5, t.red, Stroke::new(1.5_f32, t.surface));
+    }
+    let top = pts.iter().map(|p| p.1 * 1.1).fold(thr * 1.2, f64::max);
     let plot = Rect::from_min_max(rect.min + Vec2::new(40.0, 32.0), rect.max - Vec2::new(14.0, 22.0));
-    let px = |ts: f64| plot.max.x - ((now - ts) / HISTORY_SECONDS) as f32 * plot.width();
+    let px = |ts: f64| plot.max.x - ((now - ts) / seconds) as f32 * plot.width();
     let py = |a: f64| plot.max.y - (a / top) as f32 * plot.height();
 
     for a in [0.0, thr / 2.0, thr] {
@@ -283,33 +403,88 @@ fn history_chart(ui: &mut egui::Ui, t: &Theme, l: &Live) {
         Stroke::new(1.0_f32, t.grid()),
     );
     w::dashed_h(&p, plot.min.x, plot.max.x, py(thr), Stroke::new(1.0_f32, t.pending.gamma_multiply(0.8)));
-    for m in 0..=5 {
-        let ts = now - m as f64 * 60.0;
-        let label = if m == 0 { "now".to_string() } else { format!("-{m}m") };
-        let anchor = if m == 0 {
+    let step = tick_step(seconds);
+    let n = (seconds / step).round() as u32;
+    for k in 0..=n {
+        let ago = f64::from(k) * step;
+        let anchor = if k == 0 {
             Align2::RIGHT_TOP
-        } else if m == 5 {
+        } else if k == n {
             Align2::LEFT_TOP
         } else {
             Align2::CENTER_TOP
         };
-        p.text(Pos2::new(px(ts), plot.max.y + 5.0), anchor, label, theme::regular(10.5), t.faint());
+        p.text(Pos2::new(px(now - ago), plot.max.y + 5.0), anchor, tick_label(ago), theme::regular(10.5), t.faint());
     }
-    if hist.len() < 2 {
+    if pts.len() < 2 {
         return;
     }
     for (pick_max, c) in [(true, t.red), (false, t.blue)] {
-        let pts: Vec<Pos2> = hist
-            .iter()
-            .map(|(ts, a)| {
-                let v = if pick_max {
-                    a.iter().cloned().fold(f64::MIN, f64::max)
-                } else {
-                    a.iter().cloned().fold(f64::MAX, f64::min)
-                };
-                Pos2::new(px(*ts), py(v))
-            })
-            .collect();
-        p.add(egui::Shape::line(pts, Stroke::new(1.6_f32, c)));
+        let line: Vec<Pos2> =
+            pts.iter().map(|&(ts, hi, _, lo)| Pos2::new(px(ts), py(if pick_max { hi } else { lo }))).collect();
+        p.add(egui::Shape::line(line, Stroke::new(1.6_f32, c)));
+    }
+
+    // the highest current in the period: a dot on the max line (its value is in the legend)
+    if let Some((ts, amps, _, _)) = top_pin {
+        p.circle(Pos2::new(px(ts), py(amps)), 4.0, t.red, Stroke::new(1.5_f32, t.surface));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live_with(history: Vec<(f64, Vec<f64>)>) -> Live {
+        Live { history, ..Default::default() }
+    }
+
+    #[test]
+    fn a_short_period_draws_every_sample_with_its_busiest_pin() {
+        let now = 1000.0;
+        let l = live_with(vec![(900.0, vec![1.0, 2.0]), (950.0, vec![3.0, 9.0, 4.0]), (990.0, vec![5.0, 5.0])]);
+        assert_eq!(series(&l, &[], 60.0, now), vec![(950.0, 9.0, 2, 3.0), (990.0, 5.0, 1, 5.0)]);
+        assert_eq!(series(&l, &[], 300.0, now).len(), 3);
+        let trend = [PinBucket { ts: 950.0, max_amps: 20.0, max_pin: 6, min_amps: 0.0 }];
+        assert_eq!(series(&l, &trend, 300.0, now).len(), 3, "five minutes and less never use the buckets");
+    }
+
+    #[test]
+    fn a_long_period_draws_the_buckets_or_the_samples_until_they_come() {
+        let now = 10_000.0;
+        let l = live_with(vec![(9_990.0, vec![5.0])]);
+        assert_eq!(series(&l, &[], 3600.0, now), vec![(9_990.0, 5.0, 1, 5.0)], "no trend yet");
+        let trend = [
+            PinBucket { ts: 5_000.0, max_amps: 30.0, max_pin: 1, min_amps: 0.0 }, // over an hour ago
+            PinBucket { ts: 9_000.0, max_amps: 11.0, max_pin: 4, min_amps: 2.0 },
+            PinBucket { ts: 9_998.0, max_amps: 6.0, max_pin: 2, min_amps: 5.0 }, // still filling
+        ];
+        let pts = series(&l, &trend, 3600.0, now);
+        assert_eq!(pts, vec![(9_002.5, 11.0, 4, 2.0), (10_000.0, 6.0, 2, 5.0)], "middle of the bucket, never past now");
+        assert_eq!(peak(&pts), Some((9_002.5, 11.0, 4, 2.0)));
+        assert_eq!(series(&l, &trend, 900.0, now).len(), 1);
+    }
+
+    #[test]
+    fn the_peak_is_the_first_highest_and_none_without_samples() {
+        assert_eq!(peak(&[]), None);
+        let pts = [(1.0, 9.0, 1, 0.0), (2.0, 10.5, 3, 0.0), (3.0, 10.5, 5, 0.0)];
+        assert_eq!(peak(&pts), Some((2.0, 10.5, 3, 0.0)));
+    }
+
+    #[test]
+    fn the_period_falls_back_to_five_minutes_and_its_ticks_fit_it() {
+        assert_eq!(period(15), 15);
+        assert_eq!(period(0), FINE_MINUTES);
+        assert_eq!(period(7), FINE_MINUTES, "an edited ui.json");
+        for m in PERIODS {
+            let seconds = f64::from(m * 60);
+            let n = seconds / tick_step(seconds);
+            assert!((3.0..=6.0).contains(&n) && n.fract() == 0.0, "{m} min: {n} ticks");
+        }
+        let labels: Vec<String> = [0.0, 15.0, 60.0, 600.0, 3600.0].into_iter().map(tick_label).collect();
+        assert_eq!(labels, ["now", "-15s", "-1m", "-10m", "-1h"]);
+        assert_eq!(period_label(60), "1 h");
+        assert_eq!(period_label(15), "15 min");
     }
 }

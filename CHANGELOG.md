@@ -7,6 +7,14 @@ here.
 
 ## [Unreleased]
 
+### Added
+
+- The Overview's pin history can show the last 1, 5, 15 or 30 minutes or the last hour (the
+  buttons next to its title; 5 minutes by default, and the choice is remembered). The longer
+  periods keep every short spike: each 5-second step keeps its highest reading.
+- The pin history marks the highest current of the period shown, with its value and pin in
+  the chart's legend.
+
 ## [1.0.2] - 2026-11-22
 
 ### Added

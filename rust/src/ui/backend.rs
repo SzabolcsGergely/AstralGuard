@@ -45,6 +45,8 @@ pub enum Job {
     OverclockStatus,
     /// The Overclock tab's live readings (about once a second while it is visible).
     OverclockLive,
+    /// The last hour of pin current, for the Overview chart's longer periods.
+    PinTrend,
 }
 
 impl Job {
@@ -66,6 +68,7 @@ impl Job {
             Job::ApplyOverclock(c) => Request::ApplyOverclock { changes: c.clone() },
             Job::OverclockStatus => Request::OverclockStatus,
             Job::OverclockLive => Request::OverclockLive,
+            Job::PinTrend => Request::PinTrend,
         }
     }
 
@@ -399,6 +402,7 @@ mod tests {
             (Job::ApplyOverclock(patch), "apply_overclock"),
             (Job::OverclockStatus, "overclock_status"),
             (Job::OverclockLive, "overclock_live"),
+            (Job::PinTrend, "pin_trend"),
         ];
         for (job, op) in &ops {
             assert_eq!(serde_json::to_value(job.request()).unwrap()["op"], *op, "{job:?}");

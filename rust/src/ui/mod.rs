@@ -122,6 +122,8 @@ struct Opts {
     scale: Option<f32>,
     size: Option<(f32, f32)>,
     confirm: Option<String>,
+    /// The Overview chart's period in minutes, instead of the saved one.
+    history: Option<u32>,
     /// With --screenshot: exit 3 instead of 0 when the tab does not fit the window (it would
     /// scroll). CI renders every tab this way.
     check_layout: bool,
@@ -143,6 +145,7 @@ impl Opts {
                 "--screenshot" => o.screenshot = it.next().cloned(),
                 "--tab" => o.tab = it.next().cloned(),
                 "--theme" => o.theme = it.next().cloned(),
+                "--history" => o.history = it.next().and_then(|v| v.parse().ok()),
                 "--scale" => o.scale = it.next().and_then(|v| v.parse().ok()),
                 "--size" => {
                     o.size = it.next().and_then(|v| {
@@ -207,6 +210,9 @@ fn runs_on_wayland(wayland_display: Option<&str>, winit_backend: Option<&str>) -
 /// icon it was created with (both seen: a grey dot on a Safe guard).
 const ICON_RESEND_AFTER_START: Duration = Duration::from_secs(2);
 const ICON_RESEND_AFTER_SHOW: Duration = Duration::from_secs(1);
+/// How often the Overview asks for the pin trend while it shows a long period: its buckets
+/// are 5 s long, so faster would only repeat the same answer.
+const TREND_POLL: Duration = Duration::from_secs(5);
 
 fn icon_data(status: Status) -> Arc<egui::IconData> {
     const SIZE: u32 = 64;
@@ -274,6 +280,9 @@ pub fn run(args: &[String]) -> i32 {
     }
     if let Some(tab) = &opts.tab {
         prefs.last_tab = tab.clone();
+    }
+    if let Some(m) = opts.history {
+        prefs.history_minutes = m;
     }
     let visible = shot || opts.show || opts.demo || window_process || prefs.show_on_start;
 
@@ -436,6 +445,10 @@ struct App {
     next_theme_poll: Instant,
     tab: Tab,
     thermal: thermal::Thermal,
+    /// The pin chart's hour of 5 s buckets, while it shows more than five minutes.
+    trend: Vec<crate::protocol::PinBucket>,
+    /// When the trend was last asked for; None asks at the next tick.
+    trend_at: Option<Instant>,
     settings: SettingsView,
     overclock: overclock::OverclockView,
     log: log::LogView,
@@ -511,6 +524,8 @@ impl App {
             next_theme_poll: Instant::now(),
             tab,
             thermal: Default::default(),
+            trend: Vec::new(),
+            trend_at: None,
             settings: SettingsView::default(),
             overclock: Default::default(),
             log: Default::default(),
@@ -660,6 +675,7 @@ impl App {
                     self.scanning = false;
                     self.confirm = Some(Confirm::ScanResult(report.clone()));
                 }
+                (Job::PinTrend, Ok(Response::PinTrend { buckets })) => self.trend = buckets.clone(),
                 (Job::ScanSensor, other) => {
                     self.scanning = false;
                     let msg = match other {
@@ -840,6 +856,16 @@ impl App {
                 self.send(Job::OverclockLive);
             }
         }
+        // the hour of pin trend, only while the chart shows a period longer than the live history
+        if self.tab == Tab::Live
+            && self.shown
+            && self.connected
+            && live::period(self.prefs.history_minutes) > live::FINE_MINUTES
+            && self.trend_at.is_none_or(|at| at.elapsed() >= TREND_POLL)
+        {
+            self.trend_at = Some(Instant::now());
+            self.send(Job::PinTrend);
+        }
         if self.tab == Tab::Log && self.shown {
             let link = self.link.clone();
             self.log.tick(&mut |j| link.send(j));
@@ -903,11 +929,17 @@ impl App {
             }))
             .show(root, |ui| match self.tab {
                 Tab::Live => {
-                    let out = egui::ScrollArea::vertical()
-                        .id_salt("live")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| live::show(ui, &t, l, self.prefs.connector_mirror, &mut self.thermal));
+                    let mut minutes = live::period(self.prefs.history_minutes);
+                    let out = egui::ScrollArea::vertical().id_salt("live").auto_shrink([false, false]).show(ui, |ui| {
+                        let chart = live::Chart { minutes: &mut minutes, trend: &self.trend };
+                        live::show(ui, &t, l, self.prefs.connector_mirror, &mut self.thermal, chart)
+                    });
                     self.note_overflow(&out);
+                    if minutes != self.prefs.history_minutes {
+                        self.prefs.history_minutes = minutes;
+                        self.trend_at = None;
+                        self.save_prefs();
+                    }
                     if out.inner {
                         self.tab = Tab::Protection;
                     }
@@ -1759,6 +1791,22 @@ mod render_tests {
 
         finish(&mut r, Job::Exit, Ok(Response::Ok));
         assert!(r.app.quitting && r.link.guard_stopped.load(Ordering::Relaxed), "Exit stopped the guard: quit too");
+    }
+
+    #[test]
+    fn the_overview_draws_every_period_and_asks_for_the_trend_only_for_the_long_ones() {
+        for m in live::PERIODS {
+            let mut r = rig(35.0, false, Tab::Live, "dark", None);
+            r.app.prefs.history_minutes = m;
+            r.frames(5, DEFAULT_SIZE);
+            let asked = r.sent.lock().unwrap().iter().filter(|q| matches!(q, Request::PinTrend)).count();
+            if m > live::FINE_MINUTES {
+                assert_eq!(asked, 1, "{m} min: once, then every 5 s");
+                assert!(!r.app.trend.is_empty(), "{m} min: the demo's hour arrived");
+            } else {
+                assert_eq!(asked, 0, "{m} min: the live history is enough");
+            }
+        }
     }
 
     #[test]

@@ -219,6 +219,8 @@ pub struct State {
     /// The live snapshot without the histories and settings, which are filled in on read.
     pub live: Live,
     pub history: VecDeque<(f64, Vec<f64>)>,
+    /// The last hour in 5 s buckets (Request::PinTrend).
+    pub trend: VecDeque<crate::protocol::PinBucket>,
     pub imu: VecDeque<(f64, f64, f64, f64)>,
     notices: VecDeque<Notice>,
     notice_seq: u64,
@@ -315,6 +317,7 @@ impl Shared {
             state: Mutex::new(State {
                 live,
                 history: VecDeque::with_capacity(PIN_HISTORY_SAMPLES),
+                trend: VecDeque::new(),
                 imu: VecDeque::with_capacity(IMU_HISTORY_SAMPLES),
                 notices: VecDeque::new(),
                 notice_seq: 0,
@@ -357,6 +360,7 @@ impl Shared {
         if st.history.len() >= PIN_HISTORY_SAMPLES {
             st.history.pop_front();
         }
+        crate::protocol::PinBucket::add(&mut st.trend, now, &amps);
         st.history.push_back((now, amps));
     }
 
@@ -760,6 +764,7 @@ impl Shared {
     pub fn handle(&self, req: Request) -> Response {
         match req {
             Request::Live => Response::Live { live: Box::new(self.snapshot()) },
+            Request::PinTrend => Response::PinTrend { buckets: lock(&self.state).trend.iter().cloned().collect() },
             Request::Defaults => Response::Settings { settings: Settings::default() },
             Request::Check { changes } => {
                 let (errors, warnings) = config::check(&self.settings(), &changes);
@@ -1473,6 +1478,24 @@ mod request_tests {
         assert_eq!(notices.len(), 2);
         let Response::Events { notices } = shared.handle(Request::Events { since: notices[0].seq }) else { panic!() };
         assert_eq!(notices.iter().map(|n| n.message.as_str()).collect::<Vec<_>>(), ["second"]);
+    }
+
+    #[test]
+    fn the_pin_trend_answers_an_hour_in_five_second_buckets() {
+        let shared = Shared::new(Settings::default(), None, true);
+        let Response::PinTrend { buckets } = shared.handle(Request::PinTrend) else { panic!("not a trend") };
+        assert!(buckets.is_empty(), "nothing before the first sample");
+        for i in 0..40 {
+            let mut amps = vec![4.0; 6];
+            if i == 13 {
+                amps[4] = 12.5;
+            }
+            shared.record_pins(1000.0 + f64::from(i) * 0.5, amps);
+        }
+        let Response::PinTrend { buckets } = shared.handle(Request::PinTrend) else { panic!("not a trend") };
+        assert_eq!(buckets.len(), 4, "20 s of samples");
+        assert_eq!((buckets[1].max_amps, buckets[1].max_pin), (12.5, 5), "the spike, in the bucket it fell in");
+        assert!(buckets.iter().all(|b| b.min_amps == 4.0));
     }
 
     #[test]

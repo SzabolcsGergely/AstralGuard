@@ -22,6 +22,8 @@ pub struct Prefs {
     pub check_updates: bool,
     /// A release the user chose to skip: no banner for it.
     pub skipped_update: String,
+    /// How far back the Overview's pin chart reaches, in minutes (one of live::PERIODS).
+    pub history_minutes: u32,
 }
 
 impl Default for Prefs {
@@ -37,6 +39,7 @@ impl Default for Prefs {
             last_tab: "live".into(),
             check_updates: true,
             skipped_update: String::new(),
+            history_minutes: 5,
         }
     }
 }

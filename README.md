@@ -66,8 +66,8 @@ session alive. It **shuts the machine down** only if that is not enough.
   That's the evidence a bug report or RMA needs.
 - **Built to keep running**: protection runs in its own headless process. A watchdog
   restarts anything that crashes, and the dashboard can't take protection down with it.
-- **Tray icon and dashboard**: live thermal-style view of the plug, five minutes of
-  history, the sag level, every setting, the log.
+- **Tray icon and dashboard**: live thermal-style view of the plug, up to an hour of
+  history with its peak marked, the sag level, every setting, the log.
 - **Optional overclock**: undervolt, power limit, memory offset and XBAR / SYS clock
   offsets, recorded and put back exactly, kept apart from protection.
 - **Update check**: the dashboard tells you when a new release is out. It never downloads
@@ -272,7 +272,12 @@ overrides it).
 
 - **Overview**: a thermal-camera style view of the plug (colour = current, scaled to the
   thresholds), max / min / delta / total power, average voltage, response state,
-  imbalance and sag, the protection thresholds in one line, and five minutes of history.
+  imbalance and sag, the protection thresholds in one line, and the pin history: the
+  busiest and the quietest pin over the last 1, 5, 15 or 30 minutes or the last hour (5
+  minutes by default; the choice is remembered), with the period's highest current marked
+  on the chart and named in its legend (value and pin). Up to 5 minutes every sample is
+  drawn; the longer periods use 5-second buckets, each keeping its highest and lowest
+  reading, so a short spike still shows.
 - **Overclock**: an optional undervolt, power limit, memory offset and XBAR / SYS offsets
   ([below](#overclock)), with what the card runs now, refreshed every second: one row for
   power (GPU power draw, GPU temperature, core voltage, the highest pin and the connector's
