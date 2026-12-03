@@ -202,7 +202,8 @@ fn build(link: &Arc<Link>, actions: &Actions, hwnd: &Arc<AtomicIsize>) -> Option
     let ids = (open.id().clone(), log.id().clone(), pause.id().clone(), exit.id().clone());
     {
         let (link, actions, hwnd) = (link.clone(), actions.clone(), hwnd.clone());
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        // muda 0.22 takes a shared handler (Arc) and hands back the one it replaces.
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             let id = e.id();
             if *id == ids.0 {
                 act(&link, &actions, &hwnd, TrayAction::Open);
@@ -218,7 +219,7 @@ fn build(link: &Arc<Link>, actions: &Actions, hwnd: &Arc<AtomicIsize>) -> Option
             } else if *id == ids.3 {
                 act(&link, &actions, &hwnd, TrayAction::ConfirmExit);
             }
-        }));
+        })));
     }
     {
         let (link, actions, hwnd) = (link.clone(), actions.clone(), hwnd.clone());
@@ -324,7 +325,7 @@ fn run(link: Arc<Link>, actions: Actions, hwnd: Arc<AtomicIsize>) {
             MsgWaitForMultipleObjects(None, false, 250, QS_ALLINPUT);
         }
     }
-    MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+    MenuEvent::set_event_handler(None);
     TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
     drop(items); // removes the icon
 }
