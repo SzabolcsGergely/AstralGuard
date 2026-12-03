@@ -1396,7 +1396,7 @@ mod tests {
     #[test]
     fn command_line_options() {
         let args: Vec<String> = "--demo --phase 67 --tab overclock --theme oled --size 660x820 --scale 1.5 \
-                                 --confirm pause --check-layout --screenshot out.png --bogus"
+                                 --confirm pause --history 60 --check-layout --screenshot out.png --bogus"
             .split_whitespace()
             .map(Into::into)
             .collect();
@@ -1406,8 +1406,16 @@ mod tests {
         assert_eq!((o.tab.as_deref(), o.theme.as_deref()), (Some("overclock"), Some("oled")));
         assert_eq!((o.size, o.scale), (Some((660.0, 820.0)), Some(1.5)));
         assert_eq!((o.confirm.as_deref(), o.screenshot.as_deref()), (Some("pause"), Some("out.png")));
-        let o = Opts::parse(&["--size".into(), "800".into(), "--phase".into(), "soon".into()]);
-        assert_eq!((o.size, o.phase), (None, None), "a malformed value is ignored, not a crash");
+        assert_eq!(o.history, Some(60));
+        let o = Opts::parse(&[
+            "--size".into(),
+            "800".into(),
+            "--phase".into(),
+            "soon".into(),
+            "--history".into(),
+            "1h".into(),
+        ]);
+        assert_eq!((o.size, o.phase, o.history), (None, None, None), "a malformed value is ignored, not a crash");
         let o = Opts::parse(&["--window".into(), "--action".into(), "log".into(), "--show".into()]);
         assert!(o.window && o.show);
         assert_eq!(o.action.as_deref(), Some("log"));
@@ -1600,6 +1608,40 @@ mod render_tests {
                 app.modals(&ctx);
             });
             out.textures_delta.clear();
+        }
+
+        /// One frame with these input events (a pointer moving, a button pressed).
+        fn frame_events(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, DEFAULT_SIZE)),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                app.tick(&ctx);
+                app.draw(ui);
+                app.modals(&ctx);
+            });
+            out.textures_delta.clear();
+        }
+
+        /// A left click at `at`, the way a mouse gives it: move there, press, release.
+        fn click(&mut self, at: Pos2) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame_events(vec![egui::Event::PointerMoved(at)]);
+            self.frame_events(vec![button(true)]);
+            self.frame_events(vec![button(false)]);
+        }
+
+        fn trend_asks(&self) -> usize {
+            self.sent.lock().unwrap().iter().filter(|q| matches!(q, Request::PinTrend)).count()
         }
 
         fn close_click(&mut self) {
@@ -1806,6 +1848,63 @@ mod render_tests {
             } else {
                 assert_eq!(asked, 0, "{m} min: the live history is enough");
             }
+        }
+    }
+
+    #[test]
+    fn clicking_a_period_switches_the_chart_and_fetches_the_hour_at_once() {
+        let mut r = rig(35.0, false, Tab::Live, "dark", None);
+        r.frames(2, DEFAULT_SIZE);
+        assert_eq!(r.app.prefs.history_minutes, 5);
+        let buttons = live::DRAWN.with(|d| d.borrow().buttons.clone());
+        assert_eq!(buttons.iter().map(|b| b.0).collect::<Vec<_>>(), live::PERIODS, "one button per period");
+        assert!(buttons.windows(2).all(|w| w[0].1.max.x <= w[1].1.min.x), "side by side, not overlapping");
+        let hour = buttons.iter().find(|b| b.0 == 60).unwrap().1;
+        r.click(hour.center());
+        assert_eq!(r.app.prefs.history_minutes, 60, "the choice is kept for next time (ui.json)");
+        r.frames(3, DEFAULT_SIZE);
+        assert_eq!(r.trend_asks(), 1, "asked for at once, not after the 5 s wait");
+        assert!(!r.app.trend.is_empty());
+
+        // a click next to the buttons changes nothing
+        r.click(hour.right_center() + Vec2::new(200.0, 0.0));
+        assert_eq!(r.app.prefs.history_minutes, 60);
+        let one = live::DRAWN.with(|d| d.borrow().buttons.clone()).into_iter().find(|b| b.0 == 1).unwrap().1;
+        r.click(one.center());
+        assert_eq!(r.app.prefs.history_minutes, 1);
+    }
+
+    #[test]
+    fn the_hour_is_asked_for_again_every_five_seconds_while_shown() {
+        let mut r = rig(35.0, false, Tab::Live, "dark", None);
+        r.app.prefs.history_minutes = 30;
+        r.frames(3, DEFAULT_SIZE);
+        assert_eq!(r.trend_asks(), 1);
+        r.frames(2, DEFAULT_SIZE);
+        assert_eq!(r.trend_asks(), 1, "not every frame");
+        r.app.trend_at = Instant::now().checked_sub(TREND_POLL + Duration::from_millis(100));
+        r.frames(2, DEFAULT_SIZE);
+        assert_eq!(r.trend_asks(), 2, "again after 5 s");
+        // hidden, or on another tab: not at all
+        r.app.trend_at = Instant::now().checked_sub(TREND_POLL * 2);
+        r.app.tab = Tab::Imu;
+        r.frames(2, DEFAULT_SIZE);
+        assert_eq!(r.trend_asks(), 2, "only while the Overview is on screen");
+    }
+
+    #[test]
+    fn the_peak_dot_sits_in_the_plot_and_the_legend_names_it() {
+        for m in [5, 60] {
+            let mut r = rig(35.0, false, Tab::Live, "dark", None);
+            r.app.prefs.history_minutes = m;
+            r.frames(5, DEFAULT_SIZE);
+            let d = live::DRAWN.with(|d| d.borrow().clone());
+            let (plot, dot) = (d.plot.expect("a plot"), d.peak_dot.expect("a peak in the demo's history"));
+            assert!(plot.expand(0.5).contains(dot), "{m} min: {dot:?} outside {plot:?}");
+            let legend = d.legend.expect("a legend entry");
+            assert!(legend.starts_with("peak ") && legend.contains(" A · Pin"), "{legend}");
+            // the demo's cycle tops out above tier 1 at every period: the dot is on the high side
+            assert!(dot.y < plot.center().y, "{m} min: the peak is the top of the chart, {dot:?} in {plot:?}");
         }
     }
 

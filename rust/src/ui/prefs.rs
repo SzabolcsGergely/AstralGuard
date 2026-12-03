@@ -140,6 +140,7 @@ mod tests {
         assert_eq!((loaded.theme.as_str(), loaded.last_tab.as_str()), ("light", "imu"));
         assert!(loaded.check_updates);
         assert_eq!(loaded.close_action, "tray");
+        assert_eq!(loaded.history_minutes, 5, "written before the chart had periods");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

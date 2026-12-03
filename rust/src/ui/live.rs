@@ -80,6 +80,36 @@ pub fn peak(points: &[Point]) -> Option<Point> {
     points.iter().cloned().reduce(|a, b| if b.1 > a.1 { b } else { a })
 }
 
+/// The peak the chart marks: none until there is a line to put it on (two points), and none
+/// at 0 A (an idle or unplugged card has no peak worth naming).
+pub fn chart_peak(points: &[Point]) -> Option<Point> {
+    if points.len() < 2 {
+        return None;
+    }
+    peak(points).filter(|p| p.1 > 0.0)
+}
+
+/// The peak's legend entry: its value and pin, in the colour of the tier it reached.
+pub fn peak_legend(t: &Theme, amps: f64, pin: u8, s: &Settings) -> (String, Color32) {
+    (format!("peak {amps:.1} A · Pin{pin}"), amps_color(t, amps, s).unwrap_or(t.text))
+}
+
+/// Tests: where the last frame put the chart's parts, so a test can click a period button
+/// and check the peak's dot. Written by the chart on the test's own thread.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub struct Drawn {
+    pub buttons: Vec<(u32, Rect)>,
+    pub plot: Option<Rect>,
+    pub peak_dot: Option<Pos2>,
+    pub legend: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static DRAWN: std::cell::RefCell<Drawn> = std::cell::RefCell::default();
+}
+
 /// Indexes of pins far below the busiest one, by the imbalance check's own rule. Tier
 /// colours alone would paint a burnt-open 0 A pin as cool and fine.
 pub fn low_pins(pins: &[(String, f64)], s: &Settings) -> Vec<bool> {
@@ -327,6 +357,8 @@ fn history_chart(ui: &mut egui::Ui, t: &Theme, l: &Live, chart: Chart) {
     p.rect(rect, 8.0, t.surface, Stroke::new(1.0_f32, t.border), egui::StrokeKind::Inside);
     let minutes = period(*chart.minutes);
     let cap = w::paint_caption(&p, rect.min + Vec2::new(12.0, 10.0), Align2::LEFT_TOP, "Pin history", t.muted());
+    #[cfg(test)]
+    DRAWN.with(|d| *d.borrow_mut() = Drawn::default());
 
     // the period, after the caption: one click each
     let mut x = cap.max.x + 10.0;
@@ -340,6 +372,8 @@ fn history_chart(ui: &mut egui::Ui, t: &Theme, l: &Live, chart: Chart) {
             galley.size() + Vec2::new(12.0, 4.0),
         );
         let resp = ui.interact(r, ui.scope_id().with(("pin-period", m)), Sense::click());
+        #[cfg(test)]
+        DRAWN.with(|d| d.borrow_mut().buttons.push((m, r)));
         if on || resp.hovered() {
             let fill = if on { t.accent.gamma_multiply(0.25) } else { t.grid().gamma_multiply(0.5) };
             p.rect_filled(r, 5.0, fill);
@@ -357,7 +391,7 @@ fn history_chart(ui: &mut egui::Ui, t: &Theme, l: &Live, chart: Chart) {
     let now = w::now();
     let seconds = f64::from(minutes * 60);
     let pts = series(l, chart.trend, seconds, now);
-    let top_pin = if pts.len() >= 2 { peak(&pts).filter(|pk| pk.1 > 0.0) } else { None };
+    let top_pin = chart_peak(&pts);
 
     // legend, top right; the period's peak first, as the dot it is on the max line
     let mut x = rect.max.x - 12.0;
@@ -369,13 +403,10 @@ fn history_chart(ui: &mut egui::Ui, t: &Theme, l: &Live, chart: Chart) {
         x -= 26.0;
     }
     if let Some((_, amps, pin, _)) = top_pin {
-        let r = p.text(
-            Pos2::new(x, y),
-            Align2::RIGHT_CENTER,
-            format!("peak {amps:.1} A · Pin{pin}"),
-            theme::semibold(11.5),
-            amps_color(t, amps, s).unwrap_or(t.text),
-        );
+        let (text, color) = peak_legend(t, amps, pin, s);
+        #[cfg(test)]
+        DRAWN.with(|d| d.borrow_mut().legend = Some(text.clone()));
+        let r = p.text(Pos2::new(x, y), Align2::RIGHT_CENTER, text, theme::semibold(11.5), color);
         p.circle(Pos2::new(r.min.x - 9.0, r.center().y), 3.5, t.red, Stroke::new(1.5_f32, t.surface));
     }
     let top = pts.iter().map(|p| p.1 * 1.1).fold(thr * 1.2, f64::max);
@@ -426,8 +457,13 @@ fn history_chart(ui: &mut egui::Ui, t: &Theme, l: &Live, chart: Chart) {
     }
 
     // the highest current in the period: a dot on the max line (its value is in the legend)
+    #[cfg(test)]
+    DRAWN.with(|d| d.borrow_mut().plot = Some(plot));
     if let Some((ts, amps, _, _)) = top_pin {
-        p.circle(Pos2::new(px(ts), py(amps)), 4.0, t.red, Stroke::new(1.5_f32, t.surface));
+        let at = Pos2::new(px(ts), py(amps));
+        #[cfg(test)]
+        DRAWN.with(|d| d.borrow_mut().peak_dot = Some(at));
+        p.circle(at, 4.0, t.red, Stroke::new(1.5_f32, t.surface));
     }
 }
 
@@ -486,5 +522,24 @@ mod tests {
         assert_eq!(labels, ["now", "-15s", "-1m", "-10m", "-1h"]);
         assert_eq!(period_label(60), "1 h");
         assert_eq!(period_label(15), "15 min");
+    }
+
+    #[test]
+    fn the_peak_is_marked_only_on_a_line_and_above_zero() {
+        assert_eq!(chart_peak(&[(1.0, 9.0, 1, 0.0)]), None, "one point: no line to put it on");
+        assert_eq!(chart_peak(&[(1.0, 0.0, 1, 0.0), (2.0, 0.0, 2, 0.0)]), None, "an idle card");
+        assert_eq!(chart_peak(&[(1.0, 0.2, 1, 0.0), (2.0, 0.0, 2, 0.0)]), Some((1.0, 0.2, 1, 0.0)));
+    }
+
+    #[test]
+    fn the_peak_legend_names_value_and_pin_in_the_tier_colour() {
+        let t = theme::preset("dark");
+        let s = Settings::default();
+        assert_eq!(peak_legend(&t, 7.04, 2, &s), ("peak 7.0 A · Pin2".to_string(), t.text), "below tier 1");
+        assert_eq!(peak_legend(&t, s.threshold_amps, 6, &s).1, t.pending, "at tier 1: amber");
+        assert_eq!(
+            peak_legend(&t, s.critical_amps + 0.5, 3, &s),
+            (format!("peak {:.1} A · Pin3", s.critical_amps + 0.5), t.danger)
+        );
     }
 }
