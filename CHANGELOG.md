@@ -7,6 +7,8 @@ here.
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-04
+
 ### Added
 
 - The Overview's pin history can show the last 1, 5, 15 or 30 minutes or the last hour (the
@@ -108,7 +110,8 @@ The first release.
   the dashboard, or by itself when you turn that on).
   Tested on CachyOS with KDE Plasma on Wayland and the NVIDIA open kernel module.
 
-[Unreleased]: https://github.com/SzabolcsGergely/AstralGuard/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/SzabolcsGergely/AstralGuard/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/SzabolcsGergely/AstralGuard/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/SzabolcsGergely/AstralGuard/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/SzabolcsGergely/AstralGuard/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/SzabolcsGergely/AstralGuard/releases/tag/v1.0.0
