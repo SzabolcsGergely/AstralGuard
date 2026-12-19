@@ -231,14 +231,15 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
     v.menu_corner_radius = CornerRadius::same(6);
     v.extreme_bg_color = t.field();
     v.faint_bg_color = t.raised();
-    v.code_bg_color = t.field();
+    v.code.bg_color = t.field();
     v.hyperlink_color = t.accent;
     v.selection.bg_fill = t.accent.gamma_multiply(if t.dark { 0.45 } else { 0.3 });
     v.selection.stroke = Stroke::new(1.0_f32, t.text);
     v.override_text_color = None;
     v.warn_fg_color = t.pending;
     v.error_fg_color = t.danger;
-    v.striped = false;
+    v.grid.striped = false;
+    v.table.striped = false;
     v.slider_trailing_fill = true;
 
     let r = CornerRadius::same(6);

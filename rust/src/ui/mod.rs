@@ -789,11 +789,12 @@ impl App {
 
 fn save_png(path: &str, img: &egui::ColorImage) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.size[0] as u32, img.size[1] as u32);
+    let resolution = img.resolution();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), resolution[0] as u32, resolution[1] as u32);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-    let data: Vec<u8> = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
+    let data: Vec<u8> = img.pixels().iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
     writer.write_image_data(&data).map_err(|e| e.to_string())
 }
 
